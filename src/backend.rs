@@ -51,7 +51,15 @@ enum SendResolution {
 }
 
 pub(crate) struct GenericSocketBackend {
-    pub(crate) peers: scc::HashMap<PeerIdentity, Peer>,
+    /// A plain mutex rather than `scc::HashMap`: a task that releases an `scc` bucket
+    /// lock hands it to a queued async waiter, which Tokio may schedule in the LIFO
+    /// slot of the releasing worker, where no other worker can run it. If that task
+    /// then blocks on the same bucket synchronously, as `refresh_single_peer_cache`
+    /// does after `peer_connected` and `peer_disconnected` update the map, the worker
+    /// and the waiter wait on each other forever. Every critical section here is
+    /// synchronous, so a thread blocked on this lock only ever waits for a running
+    /// thread.
+    pub(crate) peers: Mutex<HashMap<PeerIdentity, Peer>>,
     fair_queue_inner: Option<Arc<Mutex<QueueInner<ZmqFramedRead, PeerIdentity>>>>,
     pub(crate) round_robin: SegQueue<PeerIdentity>,
     socket_type: SocketType,
@@ -70,7 +78,7 @@ impl GenericSocketBackend {
         options: SocketOptions,
     ) -> Self {
         Self {
-            peers: scc::HashMap::new(),
+            peers: Mutex::new(HashMap::new()),
             fair_queue_inner,
             round_robin: SegQueue::new(),
             socket_type,
@@ -132,8 +140,9 @@ impl GenericSocketBackend {
                     }
                 },
             };
-            let send_result = match self.peers.get_async(&next_peer_id).await {
-                Some(mut peer) => send_to_peer_queue(&mut peer.send_queue, message).await,
+            let send_queue = self.peer_send_queue(&next_peer_id);
+            let send_result = match send_queue {
+                Some(mut send_queue) => send_to_peer_queue(&mut send_queue, message).await,
                 None => continue,
             };
             return match send_result {
@@ -162,8 +171,8 @@ impl GenericSocketBackend {
             SendResolution::Miss(message) => message,
         };
 
-        let send_result = match self.peers.get_async(peer_id).await {
-            Some(mut peer) => send_to_peer_queue(&mut peer.send_queue, message).await,
+        let send_result = match self.peer_send_queue(peer_id) {
+            Some(mut send_queue) => send_to_peer_queue(&mut send_queue, message).await,
             None => return Err(ZmqError::Other("Destination client not found by identity")),
         };
         match send_result {
@@ -173,6 +182,13 @@ impl GenericSocketBackend {
                 Err(e.into())
             }
         }
+    }
+
+    fn peer_send_queue(&self, peer_id: &PeerIdentity) -> Option<mpsc::Sender<Message>> {
+        self.peers
+            .lock()
+            .get(peer_id)
+            .map(|peer| peer.send_queue.clone())
     }
 
     fn try_send_cached_single_peer(
@@ -232,18 +248,15 @@ impl GenericSocketBackend {
     }
 
     fn refresh_single_peer_cache(&self) {
-        let peer_count = self.peers.len();
-        self.peer_count.store(peer_count, Ordering::Release);
-
-        let mut single_peer = self.single_peer.lock();
-        if peer_count == 1 {
-            *single_peer = self.peers.begin_sync().map(|peer| SinglePeer {
-                peer_id: peer.key().clone(),
+        let peers = self.peers.lock();
+        self.peer_count.store(peers.len(), Ordering::Release);
+        *self.single_peer.lock() = match peers.iter().next() {
+            Some((peer_id, peer)) if peers.len() == 1 => Some(SinglePeer {
+                peer_id: peer_id.clone(),
                 send_queue: peer.send_queue.clone(),
-            });
-        } else {
-            *single_peer = None;
-        }
+            }),
+            _ => None,
+        };
     }
 }
 
@@ -268,7 +281,7 @@ impl SocketBackend for GenericSocketBackend {
     }
 
     fn shutdown(&self) {
-        self.peers.clear_sync();
+        self.peers.lock().clear();
         self.single_peer.lock().take();
         self.peer_count.store(0, Ordering::Release);
         // Clear fair_queue streams to ensure TCP connections are closed
@@ -288,14 +301,12 @@ impl MultiPeerBackend for GenericSocketBackend {
     async fn peer_connected(self: Arc<Self>, peer_id: &PeerIdentity, io: FramedIo) {
         let (recv_queue, send_queue) = io.into_parts();
         let (queue_sender, queue_receiver) = mpsc::channel(PEER_SEND_QUEUE_CAPACITY);
-        self.peers
-            .upsert_async(
-                peer_id.clone(),
-                Peer {
-                    send_queue: queue_sender,
-                },
-            )
-            .await;
+        self.peers.lock().insert(
+            peer_id.clone(),
+            Peer {
+                send_queue: queue_sender,
+            },
+        );
         self.refresh_single_peer_cache();
         let writer_backend = self.clone();
         let writer_peer_id = peer_id.clone();
@@ -319,7 +330,7 @@ impl MultiPeerBackend for GenericSocketBackend {
     }
 
     fn peer_disconnected(&self, peer_id: &PeerIdentity) {
-        let peer_removed = self.peers.remove_sync(peer_id).is_some();
+        let peer_removed = self.peers.lock().remove(peer_id).is_some();
         self.refresh_single_peer_cache();
         match &self.fair_queue_inner {
             None => {}
@@ -369,8 +380,8 @@ mod tests {
         let (send_queue, recv_queue) = mpsc::channel(8);
         backend
             .peers
-            .upsert_async(peer_id.clone(), Peer { send_queue })
-            .await;
+            .lock()
+            .insert(peer_id.clone(), Peer { send_queue });
         backend.refresh_single_peer_cache();
         backend.round_robin.push(peer_id.clone());
         (peer_id, recv_queue)
@@ -453,8 +464,8 @@ mod tests {
             .expect("prefill peer queue");
         backend
             .peers
-            .upsert_async(peer_id.clone(), Peer { send_queue })
-            .await;
+            .lock()
+            .insert(peer_id.clone(), Peer { send_queue });
         backend.refresh_single_peer_cache();
         backend.round_robin.push(peer_id.clone());
 
@@ -484,8 +495,8 @@ mod tests {
         drop(recv_queue);
         backend
             .peers
-            .upsert_async(peer_id.clone(), Peer { send_queue })
-            .await;
+            .lock()
+            .insert(peer_id.clone(), Peer { send_queue });
         backend.refresh_single_peer_cache();
         backend.round_robin.push(peer_id.clone());
 
@@ -497,7 +508,7 @@ mod tests {
         assert!(matches!(error, ZmqError::BufferFull(_)));
         assert_eq!(0, backend.peer_count.load(Ordering::Acquire));
         assert!(backend.single_peer.lock().is_none());
-        assert!(backend.peers.get_async(&peer_id).await.is_none());
+        assert!(!backend.peers.lock().contains_key(&peer_id));
     }
 
     #[crate::async_rt::test]
